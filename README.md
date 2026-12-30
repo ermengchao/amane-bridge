@@ -6,10 +6,18 @@ Amane Bridge lets an unmodified Whisparr v3 instance look up scenes by JAV code 
 
 ## Run with Podman
 
-Build the image from the repository root. The examples use fish.
+The examples use fish. Pull the image for Linux amd64 or arm64 from GitHub Container Registry.
 
 ```fish
-podman build -f Containerfile -t localhost/amane-bridge:latest .
+set image ghcr.io/ermengchao/amane-bridge:latest
+podman pull $image
+```
+
+The `latest` tag tracks `main`. Use `sha-<short-commit>` to pin a build. To build locally instead, run the following from the repository root.
+
+```fish
+set image localhost/amane-bridge:latest
+podman build -f Containerfile -t $image .
 ```
 
 Set the Amane server URL to an address reachable from the container. The example assumes Amane is listening on the host at port 3010. Enter the token at the prompt to keep it out of shell history.
@@ -29,7 +37,7 @@ podman run -d --init --name amane-bridge \
     -v amane-bridge-data:/data \
     -e AMANE_URL=http://host.containers.internal:3010 \
     --secret amane-token,type=env,target=AMANE_TOKEN \
-    localhost/amane-bridge:latest
+    $image
 ```
 
 The example disables proxy inheritance so requests to a local Amane server stay local. Omit `--http-proxy=false` if Amane requires the host's HTTP proxy.
