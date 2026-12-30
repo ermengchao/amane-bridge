@@ -1,6 +1,6 @@
 # Amane Bridge
 
-Amane Bridge lets an unmodified Whisparr v3 instance look up scenes by JAV code in an existing Amane library. The bridge uses the normalized code as both the scene title and code. Whisparr handles release matching, quality upgrades, and imports.
+Amane Bridge lets an unmodified Whisparr v3 instance look up scenes by JAV code using Amane. The bridge uses the normalized code as both the scene title and code. Whisparr handles release matching, quality upgrades, and imports.
 
 **Use a dedicated Whisparr instance.** The metadata URL applies to the entire instance. This proof of concept only implements a subset of the metadata API and does not forward requests to the official service.
 
@@ -80,16 +80,47 @@ bun adapter.ts
 | `PORT` | `8080` | `8080` |
 | `DB_PATH` | `bridge.sqlite` | `/data/bridge.sqlite` |
 
+## Optional automation
+
+Both features are off by default. Run one bridge per persistent database. Protect the HTTP listener **before** enabling automation. A caller who can reach scene search can cause Amane to scrape and, if discovery is enabled, cause Whisparr to monitor a scene. Use a private network or firewall rules for both IPv4 and IPv6. Only enable discovery for an Amane library whose new entries you want monitored.
+
+### Scrape missing codes
+
+Set `ON_DEMAND_SCRAPE=true` to submit an Amane scrape on an exact, valid scene search miss. Existing matches, detail refreshes, empty queries and unsupported codes never submit tasks. Ensure the token can submit and inspect tasks.
+
+The bridge posts `{"type":"scrape","number":"TEST-123"}` to `/api/tasks`, polls `/api/tasks/{id}` and repeats the exact lookup after completion. The polling window defaults to 8 seconds (`SCRAPE_WAIT_SECONDS`, 1–20). Individual HTTP calls have separate six-second timeouts. If the task is still queued or running, the result is empty. Search again later. Amane continues working independently. A failed task returns HTTP 502. Concurrent requests share work. SQLite suppresses repeat submissions for ten minutes per code and limits new submissions to ten per minute.
+
+### Discover new Amane records
+
+Enable automatic scraping on an [Amane subscription](https://sqzw-x.github.io/amane/user/scraping/) or submit a scrape in Amane. Discovery watches **all** newly created Amane entries, including manual and on-demand scrapes. It does not read RSS directly. The first successful poll establishes a baseline without importing existing records. Wait for the baseline log before testing. Later polls use creation time and numeric ID. Editing a pre-existing record does not make it new.
+
+Set these variables on the bridge container. Use a Whisparr API key from Settings → General, an existing root folder as seen **inside Whisparr**, and an existing quality profile ID. Example Podman arguments to insert before `$image` in the run command above, assuming you already created the `whisparr-api-key` Podman secret:
+
+```fish
+    -e ON_DEMAND_SCRAPE=true \
+    -e AUTO_DISCOVER=true \
+    -e WHISPARR_URL=http://host.containers.internal:3036 \
+    --secret whisparr-api-key,type=env,target=WHISPARR_API_KEY \
+    -e WHISPARR_ROOT_FOLDER=/media/adult \
+    -e WHISPARR_QUALITY_PROFILE_ID=1 \
+    -e DISCOVERY_INTERVAL_SECONDS=300 \
+    -e SEARCH_ON_ADD=false \
+```
+
+Whisparr must be able to call back to this bridge through its metadata URL. Every 300 seconds by default (range 30–86400), the bridge queues new supported codes and processes up to 20 pending entries. It skips existing movies even when unmonitored, checks the returned scene title and foreign ID, and adds exact matches as monitored. With `SEARCH_ON_ADD=false`, Whisparr can still grab future releases via RSS. Set it to `true` to request an immediate search, which may start downloads.
+
+Pending jobs survive restarts. Failed additions retry with exponential backoff up to one day. Removing a successfully processed entry from Whisparr does not requeue it. Disabling discovery pauses polling. Re-enabling with the same SQLite database catches up from the saved cursor. Use a separate database when changing libraries. The bridge never changes Whisparr profiles or root folders.
+
 ## Matching and storage
 
 - Codes contain 2–5 letters and 3–5 digits. The bridge normalizes case and separators while preserving leading zeroes.
-- The bridge checks the first 200 results from `GET /api/metadata` for an exact normalized match. No match returns an empty list. Ambiguous matches, missing studios, invalid release dates, and upstream failures return HTTP 502. Dates must use `YYYY-MM-DD`.
+- The bridge checks the first 200 results from `GET /api/metadata` for an exact normalized match. Missing matches return an empty list unless on-demand scraping resolves them. Searches with more than 200 candidates fail closed. Ambiguous matches, missing studios, invalid release dates, and upstream failures return HTTP 502. Dates must use `YYYY-MM-DD`.
 - Scene IDs are stable local UUIDs. Keep the SQLite database so detail requests can resolve IDs back to codes. If Amane returns no matching row during a detail refresh, the bridge uses the cached record.
-- Change tracking reflects local lookups only. The bridge does not poll Amane, initiate scraping, synchronize an entire library, or provide artwork and performer records.
+- The changed feed reflects local lookups only. Artwork, performer records and full historical imports are unsupported.
 
 ## Tests
 
-Run `bun test` for normalization, ID stability, date validation, authenticated lookup, exact filtering, and detail refresh.
+Run `bun test` for normalization, ID stability, date validation, authenticated lookup, exact filtering, detail refresh, task handling and discovery against simulated HTTP services.
 
 [lab.ts](lab.ts) is a separate integration harness for disposable environments. It modifies Whisparr settings and writes synthetic media under `/data`. Never point it at a production instance. The application image contains only the adapter.
 
