@@ -31,7 +31,9 @@ test("authenticated search, exact filter and detail refresh", async () => {
     },
   });
   try {
-    const handle = adapter(amane.url.href, "test", ":memory:");
+    const handle = adapter(amane.url.href, "test", ":memory:", {
+      mode: "amane",
+    });
     async function read(path: string) {
       return (
         await handle(new Request("http://fixture/v4/scene/" + path))
@@ -89,6 +91,7 @@ test("only exact search misses submit a scrape, concurrent searches share the ta
   });
   try {
     const app = adapter(amane.url.href, "fixture", ":memory:", {
+      mode: "amane",
       waitMs: 2500,
     });
     const search = async (q: string) =>
@@ -232,7 +235,7 @@ test("HTTP discovery uses the configured Whisparr key and verifies the callback 
     },
   });
   try {
-    handle = adapter(mock.url.href, "amane", ":memory:");
+    handle = adapter(mock.url.href, "amane", ":memory:", { mode: "amane" });
     const options = settings({
       AUTO_DISCOVER: "true",
       WHISPARR_URL: mock.url.href,
@@ -265,5 +268,237 @@ test("HTTP discovery uses the configured Whisparr key and verifies the callback 
   } finally {
     mock.stop(true);
     db.close();
+  }
+});
+
+import { metadataSettings, nativeClient } from "./metadata";
+
+test("metadata mode and upstream validation", () => {
+  expect(metadataSettings({}).mode).toBe("hybrid");
+  expect(() => metadataSettings({ METADATA_MODE: "unknown" })).toThrow();
+  expect(() => nativeClient("file:///tmp")).toThrow();
+  expect(() => nativeClient("https://user:secret@localhost/v4")).toThrow();
+});
+
+function sources() {
+  const local: string[] = [];
+  const native: Request[] = [];
+  const state = { offline: false, brokenFeed: false };
+  const amane = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    fetch(req) {
+      const term = new URL(req.url).searchParams.get("search")!;
+      local.push(term);
+      if (state.offline) return new Response(null, { status: 503 });
+      return Response.json({ items: term === row.number ? [row] : [] });
+    },
+  });
+  const upstream = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    async fetch(req) {
+      native.push(req);
+      const url = new URL(req.url);
+      if (url.pathname === "/v4/scene/changed")
+        return Response.json(
+          state.brokenFeed
+            ? {}
+            : [convert(row).foreignIds.stashId, "official", "official"],
+        );
+      if (url.pathname.endsWith("/missing"))
+        return Response.json({}, { status: 404 });
+      if (url.pathname.endsWith("/limit"))
+        return Response.json(
+          {},
+          {
+            status: 429,
+            headers: { "Retry-After": "90", "Set-Cookie": "private=1" },
+          },
+        );
+      if (req.method === "POST") return Response.json(await req.json());
+      return Response.json([
+        {
+          source: "official",
+          path: url.pathname,
+          params: Object.fromEntries(url.searchParams),
+        },
+      ]);
+    },
+  });
+  const metadataUrl = upstream.url.href + "v4/{route}";
+  const app = adapter(amane.url.href, "amane-secret", ":memory:", {
+    metadataUrl,
+  });
+  return {
+    local,
+    native,
+    state,
+    metadataUrl,
+    request: (path: string, init?: RequestInit) =>
+      app(new Request("http://bridge/v4/" + path, init)),
+    stop() {
+      amane.stop(true);
+      upstream.stop(true);
+    },
+  };
+}
+
+test("default hybrid prefers Amane, keeps local IDs and falls back on misses", async () => {
+  const f = sources();
+  try {
+    const read = async (path: string) => (await f.request(path)).json();
+    expect(await read("scene/search")).toEqual([]);
+    expect(await read("scene/search?q=test123")).toEqual([convert(row)]);
+    const hit = convert(row);
+    expect(await read("scene/" + hit.foreignIds.stashId)).toEqual(hit);
+    expect(await read("site/" + hit.studio.foreignIds.stashId)).toEqual(
+      hit.studio,
+    );
+    f.state.offline = true;
+    expect(await read("scene/" + hit.foreignIds.stashId)).toEqual(hit);
+    expect(f.native).toHaveLength(0);
+    f.state.offline = false;
+    expect((await read("scene/search?q=TEST-999"))[0].source).toBe("official");
+    expect((await read("scene/official"))[0].source).toBe("official");
+    expect(f.local).toEqual(["TEST-123", "TEST-123", "TEST-123", "TEST-999"]);
+  } finally {
+    f.stop();
+  }
+});
+
+test("native routes preserve metadata filters without forwarding credentials", async () => {
+  const f = sources();
+  try {
+    for (const route of [
+      "performer/search",
+      "site/search",
+      "movie/search",
+      "scene/search",
+      "site/123/scenes",
+      "performer/abc/works",
+      "tpdb/movie/changed",
+      "movie/collection/5",
+    ]) {
+      const res = await f.request(
+        route + "?q=A%20B&studio=abc&date=2025-01-01&year=2025&apikey=private",
+        {
+          headers: {
+            authorization: "Bearer local",
+            cookie: "key=local",
+            "X-Api-Key": "local",
+          },
+        },
+      );
+      expect(await res.json()).toEqual([
+        {
+          source: "official",
+          path: "/v4/" + route,
+          params: { q: "A B", studio: "abc", date: "2025-01-01", year: "2025" },
+        },
+      ]);
+    }
+    for (const req of f.native)
+      for (const key of ["authorization", "cookie", "x-api-key"])
+        expect(req.headers.has(key)).toBe(false);
+    expect(f.local).toEqual([]);
+    const limited = await f.request("scene/limit");
+    expect(limited.status).toBe(429);
+    expect(limited.headers.get("retry-after")).toBe("90");
+    expect(limited.headers.has("set-cookie")).toBe(false);
+    expect((await f.request("scene/missing")).status).toBe(404);
+  } finally {
+    f.stop();
+  }
+});
+
+test("scene change feed merges unique IDs and tolerates malformed native data", async () => {
+  const f = sources();
+  try {
+    await f.request("scene/search?q=TEST123");
+    const id = convert(row).foreignIds.stashId;
+    expect(
+      await (
+        await f.request("scene/changed?since=2020-01-01T00:00:00Z")
+      ).json(),
+    ).toEqual([id, "official"]);
+    expect(new URL(f.native[0].url).searchParams.get("since")).toBe(
+      "2020-01-01T00:00:00Z",
+    );
+    f.state.brokenFeed = true;
+    expect(await (await f.request("scene/changed")).json()).toEqual([id]);
+    expect(
+      await (
+        await f.request("scene/changed?since=2099-01-01T00:00:00Z")
+      ).json(),
+    ).toEqual([]);
+  } finally {
+    f.stop();
+  }
+});
+
+test("native skips local configuration and allows only the official bulk POST routes", async () => {
+  const f = sources();
+  try {
+    const app = adapter("", "", "/invalid/unused.sqlite", {
+      mode: "native",
+      metadataUrl: f.metadataUrl,
+    });
+    const search = await app(
+      new Request("http://bridge/v4/scene/search?q=TEST123"),
+    );
+    expect((await search.json())[0].source).toBe("official");
+    for (const route of [
+      "movie/bulk",
+      "tpdb/movie/bulk",
+      "scene/search",
+      "movie/bulk/more",
+    ]) {
+      const res = await app(
+        new Request("http://bridge/v4/" + route, {
+          method: "POST",
+          body: "[1,2]",
+        }),
+      );
+      if (route.endsWith("bulk")) expect(await res.json()).toEqual([1, 2]);
+      else expect(res.status).toBe(404);
+    }
+    expect(f.local).toHaveLength(0);
+    expect(f.native).toHaveLength(3);
+  } finally {
+    f.stop();
+  }
+});
+
+test("hybrid falls back while scraping is pending and prefers Amane once ready", async () => {
+  const f = sources();
+  let submitted = 0;
+  const amane = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    fetch(req) {
+      if (new URL(req.url).pathname === "/api/tasks") {
+        submitted++;
+        return Response.json({ id: 1, status: "queued" }, { status: 202 });
+      }
+      return Response.json({ items: submitted ? [row] : [] });
+    },
+  });
+  try {
+    const app = adapter(amane.url.href, "secret", ":memory:", {
+      waitMs: 1,
+      metadataUrl: f.metadataUrl,
+    });
+    const query = async () =>
+      (
+        await app(new Request("http://bridge/v4/scene/search?q=TEST123"))
+      ).json();
+    expect((await query())[0].source).toBe("official");
+    expect(await query()).toEqual([convert(row)]);
+    expect(submitted).toBe(1);
+    expect(f.native).toHaveLength(1);
+  } finally {
+    amane.stop(true);
+    f.stop();
   }
 });

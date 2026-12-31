@@ -2,7 +2,22 @@
 
 Amane Bridge lets an unmodified Whisparr v3 instance look up scenes by JAV code using Amane. The bridge uses the normalized code as both the scene title and code. Whisparr handles release matching, quality upgrades, and imports.
 
-**Use a dedicated Whisparr instance.** The metadata URL applies to the entire instance. This proof of concept only implements a subset of the metadata API and does not forward requests to the official service.
+## Metadata modes
+
+**Upgrading from Amane-only releases** — the default is now `hybrid`. The existing Whisparr metadata URL can stay pointed at the bridge. Set `METADATA_MODE=amane` before upgrading if search terms and IDs must stay local.
+
+| `METADATA_MODE` | Routing |
+| --- | --- |
+| `hybrid` (default) | Try Amane for supported scene codes. Forward misses, free-text searches, studio/date queries, movies, performers and other native routes to Whisparr. |
+| `amane` | Keep the previous local-only behavior. Unsupported searches return an empty array. |
+| `native` | Forward metadata requests directly. Skip Amane, SQLite, scraping and discovery. Locally generated IDs require switching back to hybrid or Amane mode. |
+
+`WHISPARR_METADATA_URL` defaults to `https://api.whisparr.com/v4/`. Use a trusted metadata server with the version prefix. A trailing `{route}` placeholder is accepted. Keep this separate from `WHISPARR_URL`, the local application API used for discovery. Pointing the upstream at the bridge itself creates a loop.
+
+Hybrid and native modes send forwarded search terms, filters and resource IDs to the upstream. The bridge only copies the query fields `q`, `since`, `year`, `studio` and `date`. It sends no incoming cookies, authorization headers or local API keys. It supports GET and the two JSON bulk POST routes for movies and TPDB movies. The upstream timeout is eight seconds. Redirects are disabled.
+
+In hybrid mode the bridge checks its SQLite records for scene and studio IDs before forwarding unknown IDs. Keep the database across upgrades. An Amane scene refresh falls back to the cached record if Amane is unavailable. The scene change feed merges and deduplicates both sources. If the native feed fails, the bridge logs a warning and returns local changes only. Empty scene searches used as health probes stay local.
+
 
 ## Run with Podman
 
@@ -74,8 +89,8 @@ bun adapter.ts
 
 | Variable | Local default | Container default |
 | --- | --- | --- |
-| `AMANE_URL` | Required | Required |
-| `AMANE_TOKEN` | Required | Required |
+| `AMANE_URL` | Required unless native | Required unless native |
+| `AMANE_TOKEN` | Required unless native | Required unless native |
 | `HOST` | `127.0.0.1` | `0.0.0.0` |
 | `PORT` | `8080` | `8080` |
 | `DB_PATH` | `bridge.sqlite` | `/data/bridge.sqlite` |
@@ -88,7 +103,7 @@ Both features are off by default. Run one bridge per persistent database. Protec
 
 Set `ON_DEMAND_SCRAPE=true` to submit an Amane scrape on an exact, valid scene search miss. Existing matches, detail refreshes, empty queries and unsupported codes never submit tasks. Ensure the token can submit and inspect tasks.
 
-The bridge posts `{"type":"scrape","number":"TEST-123"}` to `/api/tasks`, polls `/api/tasks/{id}` and repeats the exact lookup after completion. The polling window defaults to 8 seconds (`SCRAPE_WAIT_SECONDS`, 1–20). Individual HTTP calls have separate six-second timeouts. If the task is still queued or running, the result is empty. Search again later. Amane continues working independently. A failed task returns HTTP 502. Concurrent requests share work. SQLite suppresses repeat submissions for ten minutes per code and limits new submissions to ten per minute.
+The bridge posts `{"type":"scrape","number":"TEST-123"}` to `/api/tasks`, polls `/api/tasks/{id}` and repeats the exact lookup after completion. The polling window defaults to 8 seconds (`SCRAPE_WAIT_SECONDS`, 1–20). Individual HTTP calls have separate six-second timeouts. If the task is still queued or running, hybrid mode tries the native search and Amane-only mode returns an empty result. Search again later. Amane continues working independently. A failed task returns HTTP 502. Concurrent requests share work. SQLite suppresses repeat submissions for ten minutes per code and limits new submissions to ten per minute.
 
 ### Discover new Amane records
 
@@ -114,15 +129,15 @@ Pending jobs survive restarts. Failed additions retry with exponential backoff u
 ## Matching and storage
 
 - Codes contain 2–5 letters and 3–5 digits. The bridge normalizes case and separators while preserving leading zeroes.
-- The bridge checks the first 200 results from `GET /api/metadata` for an exact normalized match. Missing matches return an empty list unless on-demand scraping resolves them. Searches with more than 200 candidates fail closed. Ambiguous matches, missing studios, invalid release dates, and upstream failures return HTTP 502. Dates must use `YYYY-MM-DD`.
+- The bridge checks the first 200 results from `GET /api/metadata` for an exact normalized match. Hybrid mode forwards unresolved misses after optional scraping. Amane errors and ambiguous records do not trigger a native search. Searches with more than 200 candidates fail closed. Ambiguous matches, missing studios, invalid release dates, and upstream failures return HTTP 502. Dates must use `YYYY-MM-DD`.
 - Scene IDs are stable local UUIDs. Keep the SQLite database so detail requests can resolve IDs back to codes. If Amane returns no matching row during a detail refresh, the bridge uses the cached record.
-- The changed feed reflects local lookups only. Artwork, performer records and full historical imports are unsupported.
+- Amane records still omit artwork and performer data. Native responses retain their original metadata. Discovery only imports newly created Amane records.
 
 ## Tests
 
-Run `bun test` for normalization, ID stability, date validation, authenticated lookup, exact filtering, detail refresh, task handling and discovery against simulated HTTP services.
+Run `bun test` for normalization, ID stability, date validation, authenticated lookup, exact filtering, detail refresh, task handling, discovery, metadata routing, credential isolation and change merging against simulated HTTP services.
 
-[lab.ts](lab.ts) is a separate integration harness for disposable environments. It modifies Whisparr settings and writes synthetic media under `/data`. Never point it at a production instance. The application image contains only the adapter.
+[lab.ts](lab.ts) is a separate integration harness for disposable environments. It modifies Whisparr settings and writes synthetic media under `/data`. Never point it at a production instance. The application image excludes the lab harness.
 
 The original isolated test used Whisparr 3.6.5.1886 with simulated Amane and Torznab endpoints. Whisparr rejected an unrelated code and a 720p downgrade, selected the matching 2160p release through RSS, and replaced the 1080p library file. The imported file and the simulated download shared an inode. TorrentBlackhole used `readOnly=true` and `removeCompletedDownloads=false`. This test did not exercise live trackers, qBittorrent, or long-term seeding.
 

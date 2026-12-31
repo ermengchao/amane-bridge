@@ -15,7 +15,7 @@ async function command(name: string, args = {}) {
 import { adapter } from "./adapter";
 import { api } from "./api";
 const code = "TEST-123";
-const handle = adapter("http://127.0.0.1:8080", "fixture", ":memory:");
+const handle = adapter("http://127.0.0.1:8080", "fixture", ":memory:", { mode: "amane" });
 const server = Bun.serve({
   port: 8080,
   async fetch(req) {
